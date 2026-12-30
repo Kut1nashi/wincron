@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/xml"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"time"
@@ -20,7 +21,8 @@ const (
 	// TaskFolder isolates all wincron-managed scheduled tasks.
 	TaskFolder = `\wincron\`
 
-	maxTriggers = 48
+	maxTriggers            = 48
+	wrapperTimeoutHeadroom = 30 * time.Second
 )
 
 var xmlMonthTags = []string{
@@ -85,12 +87,23 @@ type LogonTrigger struct {
 }
 
 type CalendarTrigger struct {
-	Repetition      *Repetition      `xml:"Repetition,omitempty"`
-	StartBoundary   string           `xml:"StartBoundary"`
-	Enabled         bool             `xml:"Enabled"`
-	ScheduleByDay   *ScheduleByDay   `xml:"ScheduleByDay,omitempty"`
-	ScheduleByWeek  *ScheduleByWeek  `xml:"ScheduleByWeek,omitempty"`
-	ScheduleByMonth *ScheduleByMonth `xml:"ScheduleByMonth,omitempty"`
+	Repetition               *Repetition               `xml:"Repetition,omitempty"`
+	StartBoundary            string                    `xml:"StartBoundary"`
+	Enabled                  bool                      `xml:"Enabled"`
+	ScheduleByDay            *ScheduleByDay            `xml:"ScheduleByDay,omitempty"`
+	ScheduleByWeek           *ScheduleByWeek           `xml:"ScheduleByWeek,omitempty"`
+	ScheduleByMonth          *ScheduleByMonth          `xml:"ScheduleByMonth,omitempty"`
+	ScheduleByMonthDayOfWeek *ScheduleByMonthDayOfWeek `xml:"ScheduleByMonthDayOfWeek,omitempty"`
+}
+
+type ScheduleByMonthDayOfWeek struct {
+	Weeks      Weeks      `xml:"Weeks"`
+	DaysOfWeek DaysOfWeek `xml:"DaysOfWeek"`
+	Months     Months     `xml:"Months"`
+}
+
+type Weeks struct {
+	Week []string `xml:"Week"`
 }
 
 type Repetition struct {
@@ -212,7 +225,11 @@ func Compile(opts Options) (*Result, error) {
 
 	execLimit := "PT1H"
 	if opts.Timeout > 0 {
-		execLimit = formatISODuration(opts.Timeout)
+		limit := opts.Timeout
+		if !opts.Raw {
+			limit += wrapperTimeoutHeadroom
+		}
+		execLimit = formatISODurationCeil(limit)
 	}
 
 	execAction := buildExecAction(opts)
@@ -296,8 +313,10 @@ func buildTriggers(e *cronexpr.Expression, base time.Time) (Triggers, []string, 
 		return t, warnings, nil
 	}
 
-	// Fast path: pure minute interval "*/N * * * *"
-	if e.Minutes.Step > 0 && e.Minutes.RangeLow == 0 && e.Minutes.RangeHigh == 59 &&
+	// Fast path: pure minute interval "*/N * * * *" where N divides 60 evenly.
+	// Non-divisors of 60 (e.g. */35) reset every hour in cron and must NOT be
+	// compressed into a cross-hour PT<N>M repetition.
+	if e.Minutes.Step > 0 && 60%e.Minutes.Step == 0 && e.Minutes.RangeLow == 0 && e.Minutes.RangeHigh == 59 &&
 		e.Hours.Wildcard && e.DOM.Wildcard && e.Months.Wildcard && e.DOW.Wildcard {
 		t.CalendarTriggers = append(t.CalendarTriggers, CalendarTrigger{
 			StartBoundary: formatBoundary(base, 0, 0),
@@ -337,23 +356,44 @@ func buildTriggers(e *cronexpr.Expression, base time.Time) (Triggers, []string, 
 
 	var windows []fireWindow
 	if e.Minutes.Step > 0 && e.Minutes.RangeLow == 0 && e.Minutes.RangeHigh == 59 &&
-		e.Hours.IsRange && e.Hours.Step == 0 {
-		// Compact form: e.g. "*/15 9-18 * * 1-5" -> 1 trigger with Repetition Duration.
-		// Subtract 1 minute (e.g. PT9H59M for 09:00..18:59) so Task Scheduler never fires at 19:00.
-		spanHours := e.Hours.RangeHigh - e.Hours.RangeLow + 1
+		(e.Hours.Wildcard || (e.Hours.IsRange && e.Hours.Step == 0)) {
+		startHour := 0
+		spanHours := 24
+		if !e.Hours.Wildcard {
+			startHour = e.Hours.RangeLow
+			spanHours = e.Hours.RangeHigh - e.Hours.RangeLow + 1
+		}
+		// Subtract 1 minute (e.g. PT9H59M for 09:00..18:59) so Task Scheduler never fires at the next hour boundary.
 		dur := "PT59M"
 		if spanHours > 1 {
 			dur = fmt.Sprintf("PT%dH59M", spanHours-1)
 		}
-		windows = append(windows, fireWindow{
-			hour:   e.Hours.RangeLow,
-			minute: 0,
-			repetition: &Repetition{
-				Interval:          fmt.Sprintf("PT%dM", e.Minutes.Step),
-				Duration:          dur,
-				StopAtDurationEnd: false,
-			},
-		})
+		if 60%e.Minutes.Step == 0 {
+			// Compact form: e.g. "*/15 9-18 * * 1-5" -> 1 trigger with Repetition Duration.
+			windows = append(windows, fireWindow{
+				hour:   startHour,
+				minute: 0,
+				repetition: &Repetition{
+					Interval:          fmt.Sprintf("PT%dM", e.Minutes.Step),
+					Duration:          dur,
+					StopAtDurationEnd: false,
+				},
+			})
+		} else {
+			// Non-divisor of 60 (e.g. */35): emit one hourly PT1H trigger per minute offset
+			// so the hourly reset matches cronexpr.Next exactly.
+			for _, m := range e.Minutes.List {
+				windows = append(windows, fireWindow{
+					hour:   startHour,
+					minute: m,
+					repetition: &Repetition{
+						Interval:          "PT1H",
+						Duration:          dur,
+						StopAtDurationEnd: false,
+					},
+				})
+			}
+		}
 	} else {
 		for _, h := range e.Hours.List {
 			for _, m := range e.Minutes.List {
@@ -406,23 +446,36 @@ func buildTriggers(e *cronexpr.Expression, base time.Time) (Triggers, []string, 
 		}
 	}
 
-	// Add weekly triggers when DOW is restricted.
+	// Add weekly or month-day-of-week triggers when DOW is restricted.
 	if hasDOW {
-		if hasMonths && !hasDOM {
-			warnings = append(warnings,
-				"Windows ScheduleByWeek cannot restrict specific months; month filter is approximated. Consider splitting or verifying firing dates with 'wincron next'.")
-		}
 		dow := buildDaysOfWeekStruct(e.DOW.List)
-		for _, w := range windows {
-			t.CalendarTriggers = append(t.CalendarTriggers, CalendarTrigger{
-				StartBoundary: formatBoundary(base, w.hour, w.minute),
-				Enabled:       true,
-				Repetition:    w.repetition,
-				ScheduleByWeek: &ScheduleByWeek{
-					DaysOfWeek:    dow,
-					WeeksInterval: 1,
-				},
-			})
+		if hasMonths {
+			months := buildMonthsStruct(e.Months.List)
+			weeks := Weeks{Week: []string{"1", "2", "3", "4", "Last"}}
+			for _, w := range windows {
+				t.CalendarTriggers = append(t.CalendarTriggers, CalendarTrigger{
+					StartBoundary: formatBoundary(base, w.hour, w.minute),
+					Enabled:       true,
+					Repetition:    w.repetition,
+					ScheduleByMonthDayOfWeek: &ScheduleByMonthDayOfWeek{
+						Weeks:      weeks,
+						DaysOfWeek: dow,
+						Months:     months,
+					},
+				})
+			}
+		} else {
+			for _, w := range windows {
+				t.CalendarTriggers = append(t.CalendarTriggers, CalendarTrigger{
+					StartBoundary: formatBoundary(base, w.hour, w.minute),
+					Enabled:       true,
+					Repetition:    w.repetition,
+					ScheduleByWeek: &ScheduleByWeek{
+						DaysOfWeek:    dow,
+						WeeksInterval: 1,
+					},
+				})
+			}
 		}
 	}
 
@@ -537,11 +590,11 @@ func formatBoundary(base time.Time, hour, minute int) string {
 	return t.Format("2006-01-02T15:04:05")
 }
 
-func formatISODuration(d time.Duration) string {
+func formatISODurationCeil(d time.Duration) string {
 	if d <= 0 {
 		return "PT1H"
 	}
-	totalSec := int64(d.Seconds())
+	totalSec := int64(math.Ceil(d.Seconds()))
 	if totalSec <= 0 {
 		return "PT1S"
 	}

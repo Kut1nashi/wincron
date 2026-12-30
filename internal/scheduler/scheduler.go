@@ -5,6 +5,7 @@ package scheduler
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/csv"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf16"
 
 	"github.com/Kut1nashi/wincron/internal/crontab"
 	"github.com/Kut1nashi/wincron/internal/runner"
@@ -69,8 +71,14 @@ func Sync(backend SchedulerBackend, entries []crontab.Entry, opts SyncOptions) (
 	}
 
 	desired := make(map[string]bool, len(entries))
-	res := &SyncResult{DryRun: opts.DryRun}
+	type syncPlan struct {
+		entry    crontab.Entry
+		compiled *taskxml.Result
+		action   string
+	}
 
+	// Phase 1: compile, validate, and diff all entries in memory before any writes.
+	plans := make([]syncPlan, 0, len(entries))
 	for _, e := range entries {
 		desired[e.Name] = true
 		compiled, err := taskxml.Compile(taskxml.Options{
@@ -94,36 +102,62 @@ func Sync(backend SchedulerBackend, entries []crontab.Entry, opts SyncOptions) (
 		action := "create"
 		if exists {
 			curXML, err := backend.GetXML(e.Name)
-			if err == nil && bytes.Equal(curXML, compiled.UTF16LE) {
+			if err != nil {
+				return nil, fmt.Errorf("read existing task %q: %w", e.Name, err)
+			}
+			if bytes.Equal(curXML, compiled.UTF16LE) {
 				action = "unchanged"
 			} else {
 				action = "update"
 			}
 		}
 
-		if !opts.DryRun && (action == "create" || action == "update") {
-			if err := backend.CreateOrUpdate(e.Name, compiled.UTF16LE); err != nil {
-				return nil, fmt.Errorf("%s task %q: %w", action, e.Name, err)
+		plans = append(plans, syncPlan{
+			entry:    e,
+			compiled: compiled,
+			action:   action,
+		})
+	}
+
+	res := &SyncResult{DryRun: opts.DryRun}
+
+	// Phase 2: apply planned writes.
+	for _, p := range plans {
+		if !opts.DryRun && (p.action == "create" || p.action == "update") {
+			if err := backend.CreateOrUpdate(p.entry.Name, p.compiled.UTF16LE); err != nil {
+				return nil, fmt.Errorf("%s task %q: %w", p.action, p.entry.Name, err)
 			}
 		}
 
 		res.Actions = append(res.Actions, SyncAction{
-			Name:     e.Name,
-			Action:   action,
-			Schedule: e.Schedule,
-			Warnings: compiled.Warnings,
+			Name:     p.entry.Name,
+			Action:   p.action,
+			Schedule: p.entry.Schedule,
+			Warnings: p.compiled.Warnings,
 		})
 	}
 
 	if opts.Prune {
 		var toDelete []string
 		for name := range existing {
-			if !desired[name] {
+			if !desired[name] && !strings.Contains(name, `\`) {
 				toDelete = append(toDelete, name)
 			}
 		}
 		sort.Strings(toDelete)
 		for _, name := range toDelete {
+			curXML, err := backend.GetXML(name)
+			if err != nil {
+				return nil, fmt.Errorf("read task %q before prune: %w", name, err)
+			}
+			if !isWincronManagedXML(curXML) {
+				res.Actions = append(res.Actions, SyncAction{
+					Name:     name,
+					Action:   "skip-unmanaged",
+					Warnings: []string{fmt.Sprintf("task %q under %s is not managed by wincron; skipped pruning", name, taskxml.TaskFolder)},
+				})
+				continue
+			}
 			if !opts.DryRun {
 				if err := backend.Delete(name); err != nil {
 					return nil, fmt.Errorf("prune task %q: %w", name, err)
@@ -137,6 +171,24 @@ func Sync(backend SchedulerBackend, entries []crontab.Entry, opts SyncOptions) (
 	}
 
 	return res, nil
+}
+
+func isWincronManagedXML(raw []byte) bool {
+	s := decodeXMLText(raw)
+	return strings.Contains(s, "<Author>wincron</Author>") || strings.Contains(s, "<Description>wincron [")
+}
+
+func decodeXMLText(raw []byte) string {
+	if len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+		data := raw[2:]
+		n := len(data) / 2
+		u16 := make([]uint16, n)
+		for i := 0; i < n; i++ {
+			u16[i] = binary.LittleEndian.Uint16(data[i*2:])
+		}
+		return string(utf16.Decode(u16))
+	}
+	return string(raw)
 }
 
 // MemoryBackend is an in-memory SchedulerBackend for safe unit testing.
@@ -233,6 +285,9 @@ func (s *SchtasksBackend) List() ([]TaskInfo, error) {
 			continue
 		}
 		name := uri[len(taskxml.TaskFolder):]
+		if strings.Contains(name, `\`) {
+			continue
+		}
 		tasks = append(tasks, TaskInfo{
 			Name:   name,
 			URI:    uri,

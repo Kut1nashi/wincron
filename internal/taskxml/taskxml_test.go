@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Kut1nashi/wincron/internal/cronexpr"
 )
 
 func TestCompileSchedulesRoundTrip(t *testing.T) {
@@ -183,5 +185,237 @@ func TestCompileInvalidJobName(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected error for job name containing backslash")
+	}
+}
+
+func TestWC01MinuteStepFullDayEquivalence(t *testing.T) {
+	// Monday 2027-01-04 so weekday 1-5 matches.
+	base := time.Date(2027, 1, 4, 0, 0, 0, 0, time.UTC)
+	exprs := []string{
+		"*/15 * * * *",
+		"*/35 * * * *",
+		"*/59 * * * *",
+		"*/15 9-18 * * 1-5",
+		"*/35 9-18 * * 1-5",
+	}
+
+	for _, sched := range exprs {
+		t.Run(sched, func(t *testing.T) {
+			expr, err := cronexpr.Parse(sched)
+			if err != nil {
+				t.Fatalf("cronexpr.Parse(%q): %v", sched, err)
+			}
+			// Collect expected firing minutes from cronexpr.Next across [0, 1440).
+			expected := make(map[int]bool)
+			cur := base.Add(-time.Minute)
+			end := base.Add(24 * time.Hour)
+			for {
+				next := expr.Next(cur, 1)
+				if len(next) == 0 || !next[0].Before(end) {
+					break
+				}
+				minOfDay := int(next[0].Sub(base) / time.Minute)
+				expected[minOfDay] = true
+				cur = next[0]
+			}
+
+			res, err := Compile(Options{
+				Name:          "wc01-test",
+				Schedule:      sched,
+				Command:       "cmd.exe",
+				StartBoundary: base,
+			})
+			if err != nil {
+				t.Fatalf("Compile(%q): %v", sched, err)
+			}
+			var parsed Task
+			if err := xml.Unmarshal([]byte(res.XML), &parsed); err != nil {
+				t.Fatalf("xml.Unmarshal: %v", err)
+			}
+
+			actual := make(map[int]bool)
+			for _, tr := range parsed.Triggers.CalendarTriggers {
+				sb, err := time.ParseInLocation("2006-01-02T15:04:05", tr.StartBoundary, time.UTC)
+				if err != nil {
+					t.Fatalf("parse StartBoundary %q: %v", tr.StartBoundary, err)
+				}
+				startMin := int(sb.Sub(base) / time.Minute)
+				if tr.Repetition == nil {
+					if startMin >= 0 && startMin < 1440 {
+						actual[startMin] = true
+					}
+					continue
+				}
+				interval := parseTestISODurationMinutes(t, tr.Repetition.Interval)
+				duration := parseTestISODurationMinutes(t, tr.Repetition.Duration)
+				for offset := 0; offset <= duration; offset += interval {
+					m := startMin + offset
+					if m >= 0 && m < 1440 {
+						actual[m] = true
+					}
+				}
+			}
+
+			for m := range expected {
+				if !actual[m] {
+					t.Errorf("%s: missing firing minute %02d:%02d", sched, m/60, m%60)
+				}
+			}
+			for m := range actual {
+				if !expected[m] {
+					t.Errorf("%s: extra firing minute %02d:%02d", sched, m/60, m%60)
+				}
+			}
+		})
+	}
+}
+
+func parseTestISODurationMinutes(t *testing.T, iso string) int {
+	t.Helper()
+	if !strings.HasPrefix(iso, "PT") {
+		t.Fatalf("unexpected ISO duration %q", iso)
+	}
+	s := strings.TrimPrefix(iso, "PT")
+	total := 0
+	num := 0
+	for _, r := range s {
+		switch {
+		case r >= '0' && r <= '9':
+			num = num*10 + int(r-'0')
+		case r == 'H':
+			total += num * 60
+			num = 0
+		case r == 'M':
+			total += num
+			num = 0
+		default:
+			t.Fatalf("unsupported unit %q in %q", r, iso)
+		}
+	}
+	return total
+}
+
+func TestWC02ScheduleByMonthDayOfWeek(t *testing.T) {
+	base := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	t.Run("dom-and-dow-with-month", func(t *testing.T) {
+		res, err := Compile(Options{
+			Name:          "wc02-jan",
+			Schedule:      "0 9 1 JAN MON",
+			Command:       "cmd.exe",
+			StartBoundary: base,
+		})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		var parsed Task
+		if err := xml.Unmarshal([]byte(res.XML), &parsed); err != nil {
+			t.Fatalf("Unmarshal: %v", err)
+		}
+		if len(parsed.Triggers.CalendarTriggers) != 2 {
+			t.Fatalf("expected 2 triggers, got %d", len(parsed.Triggers.CalendarTriggers))
+		}
+		var hasMonth, hasMonthDOW bool
+		for _, tr := range parsed.Triggers.CalendarTriggers {
+			if tr.ScheduleByWeek != nil {
+				t.Fatalf("must not emit unrestricted ScheduleByWeek:\n%s", res.XML)
+			}
+			if tr.ScheduleByMonth != nil {
+				hasMonth = true
+				if tr.ScheduleByMonth.Months.January == nil || tr.ScheduleByMonth.Months.February != nil {
+					t.Errorf("unexpected ScheduleByMonth months: %+v", tr.ScheduleByMonth.Months)
+				}
+			}
+			if tr.ScheduleByMonthDayOfWeek != nil {
+				hasMonthDOW = true
+				md := tr.ScheduleByMonthDayOfWeek
+				if md.Months.January == nil || md.Months.February != nil {
+					t.Errorf("unexpected ScheduleByMonthDayOfWeek months: %+v", md.Months)
+				}
+				if md.DaysOfWeek.Monday == nil || md.DaysOfWeek.Tuesday != nil {
+					t.Errorf("unexpected DaysOfWeek: %+v", md.DaysOfWeek)
+				}
+				wantWeeks := []string{"1", "2", "3", "4", "Last"}
+				if len(md.Weeks.Week) != len(wantWeeks) {
+					t.Fatalf("Weeks = %v, want %v", md.Weeks.Week, wantWeeks)
+				}
+				for i, w := range wantWeeks {
+					if md.Weeks.Week[i] != w {
+						t.Errorf("Weeks[%d] = %q, want %q", i, md.Weeks.Week[i], w)
+					}
+				}
+			}
+		}
+		if !hasMonth || !hasMonthDOW {
+			t.Fatalf("expected both ScheduleByMonth and ScheduleByMonthDayOfWeek (hasMonth=%v, hasMonthDOW=%v)", hasMonth, hasMonthDOW)
+		}
+	})
+
+	t.Run("dow-only-with-month", func(t *testing.T) {
+		res, err := Compile(Options{
+			Name:          "wc02-feb",
+			Schedule:      "0 9 * FEB MON",
+			Command:       "cmd.exe",
+			StartBoundary: base,
+		})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		var parsed Task
+		if err := xml.Unmarshal([]byte(res.XML), &parsed); err != nil {
+			t.Fatalf("Unmarshal: %v", err)
+		}
+		if len(parsed.Triggers.CalendarTriggers) != 1 {
+			t.Fatalf("expected 1 trigger, got %d", len(parsed.Triggers.CalendarTriggers))
+		}
+		tr := parsed.Triggers.CalendarTriggers[0]
+		if tr.ScheduleByWeek != nil {
+			t.Fatalf("must not emit unrestricted ScheduleByWeek:\n%s", res.XML)
+		}
+		if tr.ScheduleByMonthDayOfWeek == nil {
+			t.Fatalf("expected ScheduleByMonthDayOfWeek:\n%s", res.XML)
+		}
+		if tr.ScheduleByMonthDayOfWeek.Months.February == nil || tr.ScheduleByMonthDayOfWeek.Months.January != nil {
+			t.Errorf("unexpected months: %+v", tr.ScheduleByMonthDayOfWeek.Months)
+		}
+	})
+}
+
+func TestWC05ExecutionTimeLimitHeadroom(t *testing.T) {
+	base := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		timeout time.Duration
+		raw     bool
+		want    string
+	}{
+		{name: "wrapper-1500ms", timeout: 1500 * time.Millisecond, raw: false, want: "PT32S"},
+		{name: "raw-1500ms", timeout: 1500 * time.Millisecond, raw: true, want: "PT2S"},
+		{name: "wrapper-10m", timeout: 10 * time.Minute, raw: false, want: "PT10M30S"},
+		{name: "raw-10m", timeout: 10 * time.Minute, raw: true, want: "PT10M"},
+		{name: "default-unset", timeout: 0, raw: false, want: "PT1H"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := Compile(Options{
+				Name:          tc.name,
+				Schedule:      "0 9 * * *",
+				Command:       "cmd.exe",
+				Timeout:       tc.timeout,
+				Raw:           tc.raw,
+				StartBoundary: base,
+			})
+			if err != nil {
+				t.Fatalf("Compile: %v", err)
+			}
+			var parsed Task
+			if err := xml.Unmarshal([]byte(res.XML), &parsed); err != nil {
+				t.Fatalf("Unmarshal: %v", err)
+			}
+			if parsed.Settings.ExecutionTimeLimit != tc.want {
+				t.Errorf("ExecutionTimeLimit = %q, want %q", parsed.Settings.ExecutionTimeLimit, tc.want)
+			}
+		})
 	}
 }

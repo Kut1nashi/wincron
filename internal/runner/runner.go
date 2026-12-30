@@ -215,13 +215,48 @@ func Exec(opts ExecOptions) (*Status, error) {
 	return status, nil
 }
 
+const maxLogChunkBytes = 64 * 1024
+
 func streamLines(wg *sync.WaitGroup, r io.Reader, tag string, logger *rotatingLogger) {
 	defer wg.Done()
-	scanner := bufio.NewScanner(r)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 1024*1024)
-	for scanner.Scan() {
-		logger.WriteLine(tag, scanner.Text())
+	br := bufio.NewReaderSize(r, maxLogChunkBytes)
+	var chunkBuf []byte
+	truncated := false
+	for {
+		frag, err := br.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			chunkBuf = append(chunkBuf, frag...)
+			if len(chunkBuf) >= maxLogChunkBytes {
+				line := strings.TrimRight(string(chunkBuf), "\r\n")
+				if !truncated {
+					logger.WriteLine(tag, line+" ...[truncated chunk]")
+					truncated = true
+				} else {
+					logger.WriteLine(tag, "...[continued chunk] "+line)
+				}
+				chunkBuf = chunkBuf[:0]
+			}
+			continue
+		}
+
+		if len(frag) > 0 || len(chunkBuf) > 0 {
+			chunkBuf = append(chunkBuf, frag...)
+			line := strings.TrimRight(string(chunkBuf), "\r\n")
+			if truncated {
+				logger.WriteLine(tag, "...[continued chunk] "+line)
+				truncated = false
+			} else {
+				logger.WriteLine(tag, line)
+			}
+			chunkBuf = chunkBuf[:0]
+		}
+
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				logger.WriteLine("WINCRON", fmt.Sprintf("read %s error: %v", strings.ToLower(tag), err))
+			}
+			return
+		}
 	}
 }
 

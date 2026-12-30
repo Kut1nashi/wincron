@@ -1,9 +1,11 @@
 package runner
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -90,5 +92,56 @@ func TestExecTimeoutReturns124(t *testing.T) {
 	}
 	if elapsed > 6*time.Second {
 		t.Fatalf("timeout took too long to kill process tree: %v", elapsed)
+	}
+}
+
+func TestWC03StreamLinesLargeLineNoDeadlock(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "huge.log")
+	logger, err := newRotatingLogger(logPath, 10*1024*1024)
+	if err != nil {
+		t.Fatalf("newRotatingLogger: %v", err)
+	}
+	defer logger.Close()
+
+	pr, pw := io.Pipe()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go streamLines(&wg, pr, "STDOUT", logger)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		big := strings.Repeat("A", 1536*1024) + "\n" // 1.5 MiB single line
+		if _, err := io.WriteString(pw, big); err != nil {
+			t.Errorf("write big line: %v", err)
+		}
+		// Sentinel trailer without trailing newline.
+		if _, err := io.WriteString(pw, "SENTINEL_TRAILER_EOF"); err != nil {
+			t.Errorf("write trailer: %v", err)
+		}
+		_ = pw.Close()
+		wg.Wait()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("streamLines deadlocked on >1.5 MiB single line")
+	}
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	content := string(data)
+	if !strings.Contains(content, "...[truncated chunk]") {
+		t.Errorf("expected truncated chunk marker in log")
+	}
+	if !strings.Contains(content, "...[continued chunk]") {
+		t.Errorf("expected continued chunk marker in log")
+	}
+	if !strings.Contains(content, "SENTINEL_TRAILER_EOF") {
+		t.Errorf("expected sentinel trailer without newline to be logged")
 	}
 }
