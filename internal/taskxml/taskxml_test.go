@@ -419,3 +419,89 @@ func TestWC05ExecutionTimeLimitHeadroom(t *testing.T) {
 		})
 	}
 }
+
+func TestWC07EquivalentManagedXML(t *testing.T) {
+	day1 := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+
+	resDay1, err := Compile(Options{
+		Name:          "daily-report",
+		Schedule:      "30 8 * * 1-5",
+		Command:       "cmd.exe",
+		Args:          []string{"/C", "echo ok"},
+		Timeout:       5 * time.Minute,
+		StartBoundary: day1,
+	})
+	if err != nil {
+		t.Fatalf("Compile day1: %v", err)
+	}
+	resDay2, err := Compile(Options{
+		Name:          "daily-report",
+		Schedule:      "30 8 * * 1-5",
+		Command:       "cmd.exe",
+		Args:          []string{"/C", "echo ok"},
+		Timeout:       5 * time.Minute,
+		StartBoundary: day2,
+	})
+	if err != nil {
+		t.Fatalf("Compile day2: %v", err)
+	}
+
+	if !EquivalentManagedXML(resDay1.UTF16LE, resDay2.UTF16LE) {
+		t.Errorf("expected same schedule across day1/day2 StartBoundary to be equivalent")
+	}
+
+	// Reformatted UTF-8 XML with different indentation and no XML declaration.
+	reformatted := strings.ReplaceAll(strings.TrimPrefix(resDay1.XML, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"), "  ", "    ")
+	if !EquivalentManagedXML([]byte(reformatted), resDay2.UTF16LE) {
+		t.Errorf("expected reformatted UTF-8 XML to be equivalent to UTF-16LE XML")
+	}
+
+	// Different time of day (08:30 -> 09:00) must NOT be equivalent.
+	resTimeChanged, err := Compile(Options{
+		Name:          "daily-report",
+		Schedule:      "0 9 * * 1-5",
+		Command:       "cmd.exe",
+		Args:          []string{"/C", "echo ok"},
+		Timeout:       5 * time.Minute,
+		StartBoundary: day2,
+	})
+	if err != nil {
+		t.Fatalf("Compile time changed: %v", err)
+	}
+	if EquivalentManagedXML(resDay1.UTF16LE, resTimeChanged.UTF16LE) {
+		t.Errorf("expected 08:30 vs 09:00 schedule to differ")
+	}
+
+	// Different command must NOT be equivalent.
+	resCmdChanged, err := Compile(Options{
+		Name:          "daily-report",
+		Schedule:      "30 8 * * 1-5",
+		Command:       "pwsh.exe",
+		Args:          []string{"/C", "echo ok"},
+		Timeout:       5 * time.Minute,
+		StartBoundary: day2,
+	})
+	if err != nil {
+		t.Fatalf("Compile cmd changed: %v", err)
+	}
+	if EquivalentManagedXML(resDay1.UTF16LE, resCmdChanged.UTF16LE) {
+		t.Errorf("expected changed command to differ")
+	}
+
+	// Different timeout must NOT be equivalent.
+	resTimeoutChanged, err := Compile(Options{
+		Name:          "daily-report",
+		Schedule:      "30 8 * * 1-5",
+		Command:       "cmd.exe",
+		Args:          []string{"/C", "echo ok"},
+		Timeout:       10 * time.Minute,
+		StartBoundary: day2,
+	})
+	if err != nil {
+		t.Fatalf("Compile timeout changed: %v", err)
+	}
+	if EquivalentManagedXML(resDay1.UTF16LE, resTimeoutChanged.UTF16LE) {
+		t.Errorf("expected changed timeout to differ")
+	}
+}

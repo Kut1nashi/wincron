@@ -2,9 +2,12 @@ package scheduler
 
 import (
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Kut1nashi/wincron/internal/crontab"
+	"github.com/Kut1nashi/wincron/internal/taskxml"
 )
 
 func TestSyncDryRunAndPruneWithMemoryBackend(t *testing.T) {
@@ -160,5 +163,73 @@ func TestWC06SyncPropagatesGetXMLError(t *testing.T) {
 	_, err := Sync(backend, entries, SyncOptions{WincronBinary: "wincron.exe"})
 	if err == nil {
 		t.Fatal("expected GetXML error to be propagated")
+	}
+}
+
+func TestWC07SyncCrossDayIdempotentAndDetectsChanges(t *testing.T) {
+	backend := NewMemoryBackend()
+	day1 := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+
+	compiledDay1, err := taskxml.Compile(taskxml.Options{
+		Name:          "daily-job",
+		Schedule:      "30 8 * * 1-5",
+		Command:       "cmd.exe",
+		Args:          []string{"/C", "echo ok"},
+		Timeout:       5 * time.Minute,
+		WincronBinary: "wincron.exe",
+		StartBoundary: day1,
+	})
+	if err != nil {
+		t.Fatalf("Compile day1: %v", err)
+	}
+	if err := backend.CreateOrUpdate("daily-job", compiledDay1.UTF16LE); err != nil {
+		t.Fatalf("seed day1 task: %v", err)
+	}
+
+	// Sync today with identical config should report unchanged despite different StartBoundary date.
+	entriesSame := []crontab.Entry{
+		{Name: "daily-job", Schedule: "30 8 * * 1-5", Command: "cmd.exe", Args: []string{"/C", "echo ok"}, Timeout: 5 * time.Minute},
+	}
+	resSame, err := Sync(backend, entriesSame, SyncOptions{DryRun: true, WincronBinary: "wincron.exe"})
+	if err != nil {
+		t.Fatalf("sync same failed: %v", err)
+	}
+	if len(resSame.Actions) != 1 || resSame.Actions[0].Action != "unchanged" {
+		t.Fatalf("expected unchanged across days, got %+v", resSame.Actions)
+	}
+
+	// Reformatted UTF-8 XML indentation should also report unchanged.
+	reformatted := strings.ReplaceAll(compiledDay1.XML, "  ", "    ")
+	if err := backend.CreateOrUpdate("daily-job", []byte(reformatted)); err != nil {
+		t.Fatalf("seed reformatted task: %v", err)
+	}
+	resRefmt, err := Sync(backend, entriesSame, SyncOptions{DryRun: true, WincronBinary: "wincron.exe"})
+	if err != nil {
+		t.Fatalf("sync reformatted failed: %v", err)
+	}
+	if len(resRefmt.Actions) != 1 || resRefmt.Actions[0].Action != "unchanged" {
+		t.Fatalf("expected unchanged for reformatted XML, got %+v", resRefmt.Actions)
+	}
+
+	// Changing time, command, or timeout must trigger update.
+	changedCases := []struct {
+		name  string
+		entry crontab.Entry
+	}{
+		{"time", crontab.Entry{Name: "daily-job", Schedule: "0 9 * * 1-5", Command: "cmd.exe", Args: []string{"/C", "echo ok"}, Timeout: 5 * time.Minute}},
+		{"command", crontab.Entry{Name: "daily-job", Schedule: "30 8 * * 1-5", Command: "pwsh.exe", Args: []string{"/C", "echo ok"}, Timeout: 5 * time.Minute}},
+		{"timeout", crontab.Entry{Name: "daily-job", Schedule: "30 8 * * 1-5", Command: "cmd.exe", Args: []string{"/C", "echo ok"}, Timeout: 10 * time.Minute}},
+		{"cron", crontab.Entry{Name: "daily-job", Schedule: "30 8 * * *", Command: "cmd.exe", Args: []string{"/C", "echo ok"}, Timeout: 5 * time.Minute}},
+	}
+	for _, tc := range changedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := Sync(backend, []crontab.Entry{tc.entry}, SyncOptions{DryRun: true, WincronBinary: "wincron.exe"})
+			if err != nil {
+				t.Fatalf("sync %s failed: %v", tc.name, err)
+			}
+			if len(res.Actions) != 1 || res.Actions[0].Action != "update" {
+				t.Fatalf("expected update for %s change, got %+v", tc.name, res.Actions)
+			}
+		})
 	}
 }

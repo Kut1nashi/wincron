@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -669,6 +670,80 @@ func encodeUTF16LEWithBOM(s string) []byte {
 		_ = binary.Write(buf, binary.LittleEndian, r)
 	}
 	return buf.Bytes()
+}
+
+// DecodeXMLText decodes a UTF-16LE (with BOM) or UTF-8 Task Scheduler XML payload to a UTF-8 string.
+func DecodeXMLText(raw []byte) string {
+	if len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+		data := raw[2:]
+		n := len(data) / 2
+		u16 := make([]uint16, n)
+		for i := 0; i < n; i++ {
+			u16[i] = binary.LittleEndian.Uint16(data[i*2:])
+		}
+		return string(utf16.Decode(u16))
+	}
+	return string(raw)
+}
+
+func parseTaskXML(raw []byte) (Task, error) {
+	text := strings.TrimSpace(DecodeXMLText(raw))
+	// Go's encoding/xml rejects encoding="UTF-16" without a custom CharsetReader even after decoding to UTF-8.
+	if strings.HasPrefix(text, "<?xml") {
+		if end := strings.Index(text, "?>"); end != -1 {
+			text = strings.TrimSpace(text[end+2:])
+		}
+	}
+	var t Task
+	if err := xml.Unmarshal([]byte(text), &t); err != nil {
+		return Task{}, err
+	}
+	return t, nil
+}
+
+func normalizeBoundaryTimeOfDay(sb string) string {
+	s := strings.TrimSpace(sb)
+	idx := strings.IndexByte(s, 'T')
+	if idx == -1 {
+		return s
+	}
+	tod := s[idx+1:]
+	if dot := strings.IndexByte(tod, '.'); dot != -1 {
+		tod = tod[:dot]
+	}
+	if z := strings.IndexAny(tod, "Z+-"); z != -1 {
+		tod = tod[:z]
+	}
+	return tod
+}
+
+func normalizeTaskForComparison(t Task) Task {
+	t.XMLName = xml.Name{}
+	t.RegistrationInfo.Author = strings.TrimSpace(t.RegistrationInfo.Author)
+	t.RegistrationInfo.Description = strings.TrimSpace(t.RegistrationInfo.Description)
+	t.RegistrationInfo.URI = strings.TrimSpace(t.RegistrationInfo.URI)
+	for i := range t.Triggers.CalendarTriggers {
+		t.Triggers.CalendarTriggers[i].StartBoundary = normalizeBoundaryTimeOfDay(t.Triggers.CalendarTriggers[i].StartBoundary)
+	}
+	return t
+}
+
+// EquivalentManagedXML compares two Task Scheduler XML documents semantically,
+// ignoring XML declaration/indentation formatting differences and date-only drift
+// in CalendarTrigger StartBoundary values.
+func EquivalentManagedXML(existingXML, desiredXML []byte) bool {
+	existing, err := parseTaskXML(existingXML)
+	if err != nil {
+		return false
+	}
+	desired, err := parseTaskXML(desiredXML)
+	if err != nil {
+		return false
+	}
+	return reflect.DeepEqual(
+		normalizeTaskForComparison(existing),
+		normalizeTaskForComparison(desired),
+	)
 }
 
 // MonthTag returns the XML element name for month index 1..12.

@@ -18,7 +18,7 @@ import (
 )
 
 // Version is injected at build time via -ldflags.
-var Version = "0.1.1"
+var Version = "0.1.2"
 
 // Run executes the CLI and returns the process exit code.
 func Run(args []string, stdout, stderr io.Writer, backend scheduler.SchedulerBackend) int {

@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -125,28 +124,30 @@ func Exec(opts ExecOptions) (*Status, error) {
 		defer cancel()
 	}
 
-	cmd := exec.Command(opts.Command, opts.Args...)
-	if opts.Cwd != "" {
-		cmd.Dir = opts.Cwd
-	}
-	configureHiddenProc(cmd)
-
-	stdoutPipe, err := cmd.StdoutPipe()
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		status.ExitCode = 1
 		status.Error = err.Error()
 		_ = writeStatusAtomic(statusPath, status)
 		return status, err
 	}
-	stderrPipe, err := cmd.StderrPipe()
+	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		status.ExitCode = 1
 		status.Error = err.Error()
 		_ = writeStatusAtomic(statusPath, status)
 		return status, err
 	}
 
-	if err := cmd.Start(); err != nil {
+	proc, err := startInJob(opts.Command, opts.Args, opts.Cwd, stdoutW, stderrW)
+	// Always close parent's copies of child write pipe ends so streamLines observes EOF on exit.
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+	if err != nil {
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
 		status.DurationMs = time.Since(start).Milliseconds()
 		status.ExitCode = 127
 		status.Error = err.Error()
@@ -155,41 +156,36 @@ func Exec(opts ExecOptions) (*Status, error) {
 		return status, err
 	}
 
-	// Attach child process to a Win32 Job Object so closing it terminates the whole tree.
-	killer, jobErr := attachProcessTree(cmd)
-	if jobErr != nil {
-		logger.WriteLine("WINCRON", fmt.Sprintf("warning: job object attach failed: %v", jobErr))
-	}
-
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go streamLines(&wg, stdoutPipe, "STDOUT", logger)
-	go streamLines(&wg, stderrPipe, "STDERR", logger)
+	go streamLines(&wg, stdoutR, "STDOUT", logger)
+	go streamLines(&wg, stderrR, "STDERR", logger)
 
-	waitCh := make(chan error, 1)
+	type waitResult struct {
+		code int
+		err  error
+	}
+	waitCh := make(chan waitResult, 1)
 	go func() {
 		wg.Wait()
-		waitCh <- cmd.Wait()
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		code, werr := proc.Wait()
+		waitCh <- waitResult{code: code, err: werr}
 	}()
 
-	var waitErr error
+	var res waitResult
 	select {
-	case waitErr = <-waitCh:
+	case res = <-waitCh:
 		// Normal completion before timeout.
-		if killer != nil {
-			_ = killer.Close()
-		}
+		_ = proc.CloseJob()
 	case <-ctx.Done():
 		status.TimedOut = true
 		status.ExitCode = TimeoutExitCode
 		status.Error = fmt.Sprintf("timed out after %s", opts.Timeout)
 		logger.WriteLine("WINCRON", status.Error)
-		if killer != nil {
-			_ = killer.Terminate()
-			_ = killer.Close()
-		} else if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
+		_ = proc.Terminate()
+		_ = proc.CloseJob()
 		// Give pipes a brief moment to drain after forced termination.
 		select {
 		case <-waitCh:
@@ -198,13 +194,10 @@ func Exec(opts ExecOptions) (*Status, error) {
 	}
 
 	status.DurationMs = time.Since(start).Milliseconds()
-	if !status.TimedOut && waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
-			status.ExitCode = exitErr.ExitCode()
-		} else {
-			status.ExitCode = 1
-			status.Error = waitErr.Error()
+	if !status.TimedOut {
+		status.ExitCode = res.code
+		if res.err != nil {
+			status.Error = res.err.Error()
 		}
 	}
 

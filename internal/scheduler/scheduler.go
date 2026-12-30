@@ -5,7 +5,6 @@ package scheduler
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/csv"
 	"fmt"
 	"os"
@@ -13,7 +12,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"unicode/utf16"
 
 	"github.com/Kut1nashi/wincron/internal/crontab"
 	"github.com/Kut1nashi/wincron/internal/runner"
@@ -105,7 +103,7 @@ func Sync(backend SchedulerBackend, entries []crontab.Entry, opts SyncOptions) (
 			if err != nil {
 				return nil, fmt.Errorf("read existing task %q: %w", e.Name, err)
 			}
-			if bytes.Equal(curXML, compiled.UTF16LE) {
+			if taskxml.EquivalentManagedXML(curXML, compiled.UTF16LE) {
 				action = "unchanged"
 			} else {
 				action = "update"
@@ -174,21 +172,8 @@ func Sync(backend SchedulerBackend, entries []crontab.Entry, opts SyncOptions) (
 }
 
 func isWincronManagedXML(raw []byte) bool {
-	s := decodeXMLText(raw)
+	s := taskxml.DecodeXMLText(raw)
 	return strings.Contains(s, "<Author>wincron</Author>") || strings.Contains(s, "<Description>wincron [")
-}
-
-func decodeXMLText(raw []byte) string {
-	if len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
-		data := raw[2:]
-		n := len(data) / 2
-		u16 := make([]uint16, n)
-		for i := 0; i < n; i++ {
-			u16[i] = binary.LittleEndian.Uint16(data[i*2:])
-		}
-		return string(utf16.Decode(u16))
-	}
-	return string(raw)
 }
 
 // MemoryBackend is an in-memory SchedulerBackend for safe unit testing.
