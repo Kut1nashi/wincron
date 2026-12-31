@@ -1,5 +1,6 @@
 # wincron
 
+[![CI](https://github.com/Kut1nashi/wincron/actions/workflows/ci.yml/badge.svg)](https://github.com/Kut1nashi/wincron/actions/workflows/ci.yml)
 [![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20amd64%20%7C%20arm64-0078D4?logo=windows)](https://github.com/Kut1nashi/wincron)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen)](#build--test)
@@ -11,8 +12,8 @@ English | [简体中文](README_CN.md)
 
 1. **5-field Unix Cron Parser, Explainer & Predictor** — supports `*`, steps (`*/15`), ranges (`9-18`), lists (`1,3,5`), `JAN-DEC` / `SUN-SAT` aliases (`0` and `7` both mean Sunday), and classic macros (`@hourly`, `@daily`, `@midnight`, `@weekly`, `@monthly`, `@yearly`, `@annually`, `@reboot`, `@logon`).
 2. **Cron to Windows Task Scheduler 2.0 XML Compiler** — compiles expressions into valid `<Task version="1.2">` XML (`http://schemas.microsoft.com/windows/2004/02/mit/task`, UTF-16LE with BOM) ready for `schtasks.exe /Create /XML`.
-3. **Zero-Window Executor (`CREATE_NO_WINDOW`) & Log Rotation** — executes scheduled jobs without flashing black console windows, isolates child process trees in a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so timeouts kill cleanly with exit code `124`, writes timestamped logs with automatic `.log.1` rotation, and records atomic `status.json` metadata.
-4. **Declarative `wincron.tab` Sync** — reconciles jobs strictly under the `\wincron\` Task Scheduler folder with `--dry-run` and `--prune`, never touching system or third-party tasks.
+3. **Zero-Window Executor (`CREATE_NO_WINDOW`) & Log Rotation** — executes scheduled jobs without flashing black console windows, launches child processes suspended (`CREATE_SUSPENDED`) and assigns them to a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before resuming so timeouts kill the entire process tree cleanly with exit code `124`, writes timestamped logs with automatic `.log.1` rotation, and records atomic `status.json` metadata.
+4. **Declarative `wincron.tab` Sync** — reconciles managed jobs strictly under the `\wincron\` Task Scheduler folder using semantic XML comparison (avoiding spurious daily diffs) with `--dry-run` and ownership-checked `--prune`, never touching system or third-party tasks.
 
 ## Quick Start
 
@@ -95,6 +96,8 @@ Compiled XML (abbreviated):
 ```
 
 Use `--raw` if you want `<Exec>` to invoke the target command directly instead of wrapping through `wincron.exe exec`.
+
+> Note: `wincron compile` prints `encoding="UTF-8"` to stdout for terminal readability; writing to disk (`--out`) or importing into Windows Task Scheduler (`sync`) automatically emits `encoding="UTF-16"` in UTF-16LE with BOM as required by `schtasks.exe`.
 
 ## Comparison
 

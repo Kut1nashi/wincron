@@ -1,5 +1,6 @@
 # wincron
 
+[![CI](https://github.com/Kut1nashi/wincron/actions/workflows/ci.yml/badge.svg)](https://github.com/Kut1nashi/wincron/actions/workflows/ci.yml)
 [![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20amd64%20%7C%20arm64-0078D4?logo=windows)](https://github.com/Kut1nashi/wincron)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen)](#构建与测试)
@@ -11,8 +12,8 @@
 
 1. **完整5字段Unix Cron解析、自然语言解释与预测**：支持`*`、步长（`*/15`）、范围（`9-18`）、列表（`1,3,5`）、英文月份/星期别名（`JAN-DEC`/`SUN-SAT`，`0`和`7`均代表周日）以及经典宏（`@hourly`、`@daily`/`@midnight`、`@weekly`、`@monthly`、`@yearly`/`@annually`、`@reboot`/`@logon`）。
 2. **Cron→Windows Task Scheduler 2.0 XML精准编译器**：生成符合官方Schema（`http://schemas.microsoft.com/windows/2004/02/mit/task`、UTF-16LE带BOM）的`<Task version="1.2">` XML，可直接导入`schtasks.exe /Create /XML`。
-3. **零黑框执行器（`CREATE_NO_WINDOW`）与日志轮转**：执行计划任务时不闪黑框，并通过Win32 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）确保超时后清理整棵子进程树（退出码`124`）；实时带时间戳写入日志并按阈值自动轮转为`.log.1`，同时原子写入`status.json`状态文件。
-4. **声明式`wincron.tab`清单同步**：所有受管任务严格隔离在`\wincron\`目录下，支持`--dry-run`预览与`--prune`清理陈旧任务，绝不触碰系统或其他软件的计划任务。
+3. **零黑框执行器（`CREATE_NO_WINDOW`）与日志轮转**：执行计划任务时不闪黑框，以`CREATE_SUSPENDED`挂起创建子进程并先绑定Win32 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）再恢复运行，确保超时后清理整棵子进程树（退出码`124`）；实时带时间戳写入日志并按阈值自动轮转为`.log.1`，同时原子写入`status.json`状态文件。
+4. **声明式`wincron.tab`清单同步**：所有受管任务严格隔离在`\wincron\`目录下，基于语义化XML比对避免跨自然日误刷新，支持`--dry-run`预览与带归属校验的`--prune`清理，绝不触碰系统或手动创建的第三方计划任务。
 
 ## 快速开始
 
@@ -95,6 +96,8 @@ wincron compile --name weekday-digest --schedule "30 8 * * 1-5" --cwd E:\app -- 
 ```
 
 如需直接执行目标命令而不经过`wincron.exe exec`包装，可添加`--raw`参数。
+
+> 说明：`wincron compile`输出到终端标准输出时默认采用`encoding="UTF-8"`便于阅读；通过`--out`落盘或`sync`导入Windows计划任务时，会自动生成`schtasks.exe`要求的`encoding="UTF-16"`（UTF-16LE带BOM）文件。
 
 ## 能力对比
 
